@@ -41,6 +41,30 @@ steps:
     displayName: Install dependencies
 
   - script: |
+      echo "endpoint=$FOUNDRY_ENDPOINT"
+      echo "model=$FOUNDRY_MODEL"
+      echo "api_version=$FOUNDRY_API_VERSION"
+      if [ -z "$FOUNDRY_API_KEY" ]; then
+        echo "ERROR: FOUNDRY_API_KEY is missing or empty"
+        exit 1
+      else
+        echo "api_key length=${#FOUNDRY_API_KEY}"
+      fi
+      if [ -z "$SYSTEM_ACCESSTOKEN" ]; then
+        echo "ERROR: SYSTEM_ACCESSTOKEN is missing (System.AccessToken not mapped)"
+        exit 1
+      else
+        echo "system_accesstoken length=${#SYSTEM_ACCESSTOKEN}"
+      fi
+    displayName: 'Debug: verify env vars (remove after testing)'
+    env:
+      FOUNDRY_API_KEY: $(FOUNDRY_API_KEY)
+      FOUNDRY_ENDPOINT: $(FOUNDRY_ENDPOINT)
+      FOUNDRY_MODEL: $(FOUNDRY_MODEL)
+      FOUNDRY_API_VERSION: $(FOUNDRY_API_VERSION)
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+  - script: |
       . .venv/bin/activate
       python pr_review.py
     displayName: Review PR with Copilot SDK + Foundry

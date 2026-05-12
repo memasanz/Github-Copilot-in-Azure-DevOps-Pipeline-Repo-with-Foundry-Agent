@@ -140,12 +140,87 @@ This is what makes the pipeline run on every PR.
 
 ## 7. Try it out
 
-1. Create a new branch, make a small change, push it.
-2. Open a **Pull Request** into `main` (or whichever branch you applied the
-   policy to).
-3. Watch the pipeline run on the PR's **Checks** tab.
-4. When it completes, a comment titled **🤖 Copilot SDK Review (via Azure AI
-   Foundry)** appears on the PR.
+Below is the full happy-path from a fresh clone to seeing the review comment.
+
+### 7a. Clone the repo locally (if you haven't)
+
+```powershell
+git clone https://dev.azure.com/<org>/<project>/_git/<repo>
+cd <repo>
+```
+
+### 7b. Create a feature branch and make a small change
+
+```powershell
+git checkout -b feature/test-copilot-reviewer
+
+# make any change so there's something to review
+Add-Content -Path README.md -Value "`n<!-- test change for Copilot reviewer -->"
+
+git add README.md
+git commit -m "Test: trigger Copilot PR reviewer"
+```
+
+### 7c. Push the branch
+
+```powershell
+git push -u origin feature/test-copilot-reviewer
+```
+
+The CLI output includes a "Create a pull request" URL — Ctrl+click it, or
+follow step 7d.
+
+### 7d. Open the Pull Request
+
+**Option A — Web UI**
+
+1. Open Azure DevOps → **Repos → Pull requests → New pull request**.
+2. **Source:** `feature/test-copilot-reviewer` → **Target:** `main`.
+3. Title/description: anything. Click **Create**.
+
+**Option B — Azure CLI** (requires `az login` and `az extension add --name azure-devops`)
+
+```powershell
+az repos pr create `
+  --repository <repo> `
+  --source-branch feature/test-copilot-reviewer `
+  --target-branch main `
+  --title "Test: trigger Copilot PR reviewer" `
+  --description "Smoke test for the Copilot SDK reviewer." `
+  --org https://dev.azure.com/<org> `
+  --project <project> `
+  --open
+```
+
+### 7e. Watch the pipeline run
+
+1. On the PR page, the **Checks / Status** section shows
+   `Copilot PR Review` queued, then running.
+2. Click it to see live logs from the pipeline.
+3. When the **"Review PR with Copilot SDK + Foundry"** step finishes (~30–90s
+   depending on the model), refresh the PR.
+
+### 7f. Confirm the comment
+
+A new top-level thread appears on the PR, titled:
+
+> **🤖 Copilot SDK Review (via Azure AI Foundry)**
+>
+> ## Summary
+> ...
+> ## Findings
+> ...
+> ## Suggestions
+> ...
+
+### 7g. Iterate
+
+- Push more commits to the same branch → the policy re-runs the pipeline and
+  posts a **new** review comment for each update.
+- Edit `REVIEWER_PROMPT` in `pr_review.py` to tune the review style; commit
+  and push to test the new prompt.
+- When done testing, **Abandon** the PR (don't merge) to keep `main` clean,
+  or delete the branch afterwards.
 
 ---
 
