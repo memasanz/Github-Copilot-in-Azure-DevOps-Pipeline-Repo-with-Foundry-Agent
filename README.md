@@ -1,5 +1,7 @@
 # Copilot SDK PR Reviewer (Azure AI Foundry + Azure DevOps)
 
+![Copilot SDK PR Reviewer in action](image/screenshot.jpg)
+
 Use the [GitHub Copilot Python SDK](https://github.com/github/copilot-sdk) with
 your own [Azure AI Foundry](https://ai.azure.com/) model to automatically
 review pull requests in **Azure Repos Git** and post the review as a PR
