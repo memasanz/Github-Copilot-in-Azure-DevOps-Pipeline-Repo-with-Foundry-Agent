@@ -29,19 +29,15 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from copilot import CopilotClient
-from copilot.generated.session_events import (
-    AssistantMessageData,
-    SessionErrorData,
-    SessionIdleData,
-)
 from copilot.session import PermissionHandler
 
 from foundry_copilot import build_provider
 
 MAX_DIFF_CHARS = 60_000
+REVIEW_TIMEOUT_SECONDS = 300
 
-REVIEWER_PROMPT = """You are a senior software engineer performing a code review.
-Review the pull-request diff below. Be concise, actionable, and skip nitpicks.
+SYSTEM_PROMPT = """You are a senior software engineer performing a code review.
+Be concise, actionable, and skip nitpicks (style, formatting).
 
 Respond in Markdown with these sections:
 ## Summary
@@ -50,9 +46,10 @@ One short paragraph describing what the PR does.
 A bulleted list of concrete issues (bugs, security, perf, correctness).
 Cite file + line where possible. If none, write "No blocking issues found."
 ## Suggestions
-Optional improvements (style/clarity/tests). Keep brief.
+Optional improvements (clarity, tests). Keep brief."""
 
-Diff:
+USER_PROMPT = """Review the following pull-request diff.
+
 ```diff
 {diff}
 ```
@@ -89,27 +86,13 @@ async def review(diff: str) -> str:
             on_permission_request=PermissionHandler.approve_all,
             model=model,
             provider=provider,
+            system_message={"mode": "append", "content": SYSTEM_PROMPT},
         ) as session:
-            done = asyncio.Event()
-            chunks: list[str] = []
-            error: list[str] = []
-
-            def on_event(event):
-                data = event.data
-                if isinstance(data, AssistantMessageData):
-                    chunks.append(data.content)
-                elif isinstance(data, SessionErrorData):
-                    error.append(f"{data.error_type}: {data.message}")
-                    done.set()
-                elif isinstance(data, SessionIdleData):
-                    done.set()
-
-            session.on(on_event)
-            await session.send(REVIEWER_PROMPT.format(diff=diff))
-            await done.wait()
-            if error and not chunks:
-                raise RuntimeError(f"Copilot session error: {error[0]}")
-            return "\n".join(chunks).strip()
+            response = await session.send_and_wait(
+                USER_PROMPT.format(diff=diff),
+                timeout=REVIEW_TIMEOUT_SECONDS,
+            )
+            return response.data.content.strip()
 
 
 def post_pr_comment(content: str) -> None:
