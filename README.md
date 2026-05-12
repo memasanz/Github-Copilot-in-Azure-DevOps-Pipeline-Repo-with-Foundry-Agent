@@ -278,3 +278,5 @@ To limit how much diff is sent, change `MAX_DIFF_CHARS` (default 60,000).
   regenerate it from the Azure portal.
 - Consider switching to **Workload Identity Federation** + Entra ID auth for
   Foundry instead of an API key for production use.
+
+<!-- test change for Copilot reviewer -->
