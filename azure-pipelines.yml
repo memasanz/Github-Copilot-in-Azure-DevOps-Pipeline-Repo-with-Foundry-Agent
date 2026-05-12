@@ -1,0 +1,56 @@
+# Azure DevOps pipeline for running the GitHub Copilot SDK + Foundry script
+# on every pull request.
+#
+# For Azure Repos Git, the `pr:` YAML trigger is IGNORED. To run this on PRs,
+# create a Build Validation branch policy on the target branch (e.g. main):
+#   Project Settings -> Repos -> Branches -> (branch) -> Branch policies
+#   -> Build validation -> + add -> select this pipeline.
+#
+# Secrets required (Pipelines -> Library or pipeline variables, mark as secret):
+#   FOUNDRY_API_KEY     - your Azure AI Foundry / Azure OpenAI key
+#   FOUNDRY_ENDPOINT    - e.g. https://mmz-ai-foundry-eastus2.services.ai.azure.com
+#   FOUNDRY_MODEL       - deployment name, e.g. gpt-5.2
+#   FOUNDRY_API_VERSION - optional, default below
+
+trigger: none           # Don't run on regular pushes; PR policy drives it.
+pr: none                # Ignored on Azure Repos; kept for clarity.
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: foundry-copilot           # Variable group holding the secrets above.
+  # Or define inline (non-secret only):
+  # FOUNDRY_API_VERSION: 2024-10-21
+
+steps:
+  - checkout: self
+    fetchDepth: 0          # full history so we can diff against the target branch
+    persistCredentials: true
+
+  - task: UsePythonVersion@0
+    displayName: Use Python 3.12
+    inputs:
+      versionSpec: '3.12'
+
+  - script: |
+      python -m venv .venv
+      . .venv/bin/activate
+      python -m pip install --upgrade pip
+      pip install -r requirements.txt
+    displayName: Install dependencies
+
+  - script: |
+      . .venv/bin/activate
+      python pr_review.py
+    displayName: Review PR with Copilot SDK + Foundry
+    condition: eq(variables['Build.Reason'], 'PullRequest')
+    env:
+      # Foundry / model secrets (from variable group)
+      FOUNDRY_API_KEY: $(FOUNDRY_API_KEY)
+      FOUNDRY_ENDPOINT: $(FOUNDRY_ENDPOINT)
+      FOUNDRY_MODEL: $(FOUNDRY_MODEL)
+      FOUNDRY_API_VERSION: $(FOUNDRY_API_VERSION)
+      # Required so the script can call the Azure DevOps REST API to post a comment.
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
