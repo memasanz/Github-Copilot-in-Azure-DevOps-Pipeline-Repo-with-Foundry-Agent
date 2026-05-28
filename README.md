@@ -14,7 +14,7 @@ Python glue required.
 | File | Purpose |
 |------|---------|
 | `azure-pipelines.yml` | Self-contained Azure DevOps pipeline: installs Copilot CLI, runs it against the PR diff in BYOK mode, posts the review back as a PR comment. |
-| `foundry_copilot.py` | Optional local smoke test: asks the Copilot Python SDK a question using a Foundry API key, so you can verify your endpoint/key/deployment before wiring up the pipeline. |
+| `foundry_copilot.py` | Optional local smoke test (**not used by the pipeline**): asks the Copilot Python SDK a question using a Foundry API key, so you can verify your endpoint/key/deployment before wiring up the pipeline. |
 | `requirements.txt` | Dependencies for the local smoke test only (`github-copilot-sdk`, `python-dotenv`). The pipeline itself does not use Python. |
 | `.env.example` | Template for local configuration. |
 
@@ -78,11 +78,18 @@ Everything lives in `azure-pipelines.yml`. The relevant steps are:
    `FOUNDRY_ENDPOINT`, the step exports the right `COPILOT_PROVIDER_*`
    variables (see table below), then runs:
    ```bash
-   copilot -p "$(cat prompt.md)" --allow-all-tools --no-ask-user -s > review.md
+   copilot -p "$(cat prompt.md)" \
+     --allow-all-tools \
+     --deny-tool='shell' \
+     --deny-tool='write' \
+     --no-ask-user -s > review.md
    ```
    - `-p` puts the CLI in non-interactive prompt mode (exits when done).
    - `--allow-all-tools` skips per-tool approval prompts (safe on an
      ephemeral hosted agent).
+   - `--deny-tool='shell'` / `--deny-tool='write'` shrink the
+     prompt-injection blast radius: the diff is already inlined, so the
+     agent has no reason to spawn shells or mutate the repo.
    - `--no-ask-user` disables the CLI's `ask_user` tool so it can't block
      waiting on a human.
    - `-s` (silent) prints only the final assistant response — perfect for
@@ -319,14 +326,14 @@ az repos pr create `
 1. On the PR page, the **Checks / Status** section shows
    `Copilot PR Review` queued, then running.
 2. Click it to see live logs from the pipeline.
-3. When the **"Review PR with Copilot SDK + Foundry"** step finishes (~30–90s
+3. When the **"Review PR with Copilot CLI + Foundry"** step finishes (~30–90s
    depending on the model), refresh the PR.
 
 ### 7f. Confirm the comment
 
 A new top-level thread appears on the PR, titled:
 
-> **🤖 Copilot SDK Review (via Azure AI Foundry)**
+> **### 🤖 Copilot CLI Review (via Azure AI Foundry)**
 >
 > ## Summary
 > ...
@@ -359,7 +366,9 @@ azure-pipelines.yml
   1. npm install -g @github/copilot
   2. git fetch origin <target>; git diff <merge-base>..HEAD > pr.diff
   3. export COPILOT_PROVIDER_* (BYOK → Azure Foundry)
-  4. copilot -p "$(cat prompt.md)" --allow-all-tools --no-ask-user -s > review.md
+  4. copilot -p "$(cat prompt.md)" --allow-all-tools \
+            --deny-tool=shell --deny-tool=write \
+            --no-ask-user -s > review.md
   5. curl POST /pullRequests/{id}/threads  with SYSTEM_ACCESSTOKEN
 ```
 
@@ -402,5 +411,3 @@ same step.
   regenerate it from the Azure portal.
 - Consider switching to **Workload Identity Federation** + Entra ID auth for
   Foundry instead of an API key for production use.
-
-<!-- test change for Copilot reviewer -->
