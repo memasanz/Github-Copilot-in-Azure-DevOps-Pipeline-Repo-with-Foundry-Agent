@@ -1,80 +1,319 @@
-# Azure DevOps pipeline for running the GitHub Copilot SDK + Foundry script
-# on every pull request.
+# Azure DevOps pipeline that runs the GitHub Copilot CLI ( in BYOK mode, backed
+# by Azure AI Foundry) against the PR diff and posts the review back as a PR
+# comment. Everything happens in this file — no Python script required.
 #
 # For Azure Repos Git, the `pr:` YAML trigger is IGNORED. To run this on PRs,
 # create a Build Validation branch policy on the target branch (e.g. main):
 #   Project Settings -> Repos -> Branches -> (branch) -> Branch policies
 #   -> Build validation -> + add -> select this pipeline.
 #
-# Secrets required (Pipelines -> Library or pipeline variables, mark as secret):
-#   FOUNDRY_API_KEY     - your Azure AI Foundry / Azure OpenAI key
+# Secrets required (Pipelines -> Library -> variable group `foundry-copilot`):
+#   FOUNDRY_API_KEY     - your Azure AI Foundry / Azure OpenAI key (secret)
 #   FOUNDRY_ENDPOINT    - e.g. https://mmz-ai-foundry-eastus2.services.ai.azure.com
+#                         or  https://my-resource.openai.azure.com
 #   FOUNDRY_MODEL       - deployment name, e.g. gpt-5.2
-#   FOUNDRY_API_VERSION - optional, default below
+#   FOUNDRY_API_VERSION - optional, only used for *.openai.azure.com endpoints
 
+# =============================================================================
+# Pipeline lifecycle (top-level YAML)
+# =============================================================================
+# trigger / pr: both disabled because Azure Repos Git ignores YAML PR triggers.
+# A Build Validation branch policy on the target branch is what actually fires
+# this pipeline on every PR push.
 trigger: none           # Don't run on regular pushes; PR policy drives it.
 pr: none                # Ignored on Azure Repos; kept for clarity.
 
+# Microsoft-hosted Linux agent. Ships with git, curl, jq, node, npm — all the
+# tools this pipeline needs (we install Copilot CLI on top).
 pool:
   vmImage: ubuntu-latest
 
+# Pulls FOUNDRY_API_KEY / FOUNDRY_ENDPOINT / FOUNDRY_MODEL / FOUNDRY_API_VERSION
+# from a variable group in Pipelines → Library. Keeps secrets out of source.
 variables:
-  - group: foundry-copilot           # Variable group holding the secrets above.
-  # Or define inline (non-secret only):
-  # FOUNDRY_API_VERSION: 2024-10-21
+  - group: foundry-copilot
 
 steps:
+  # ---------------------------------------------------------------------------
+  # Step 1: Check out the source
+  # ---------------------------------------------------------------------------
+  # fetchDepth: 0          — need full history so `git merge-base` works.
+  # persistCredentials: true — keep the System.AccessToken creds on the remote
+  #                            so subsequent `git fetch origin <target>` succeeds.
   - checkout: self
-    fetchDepth: 0          # full history so we can diff against the target branch
+    fetchDepth: 0
     persistCredentials: true
 
-  - task: UsePythonVersion@0
-    displayName: Use Python 3.12
+  # ---------------------------------------------------------------------------
+  # Step 2: Provide a Node runtime (Copilot CLI is a Node package)
+  # ---------------------------------------------------------------------------
+  - task: UseNode@1
+    displayName: Use Node.js 20
     inputs:
-      versionSpec: '3.12'
+      version: '20.x'
+
+  # ---------------------------------------------------------------------------
+  # Step 3: Install the GitHub Copilot CLI (pinned for reproducibility)
+  # ---------------------------------------------------------------------------
 
   - script: |
-      python -m venv .venv
-      . .venv/bin/activate
-      python -m pip install --upgrade pip
-      pip install -r requirements.txt
-    displayName: Install dependencies
+      set -euo pipefail
+      # jq is used later to build the PR comment JSON payload. ubuntu-latest
+      # ships with it, but fail fast & loud if a future image drops it.
+      command -v jq >/dev/null || { echo "jq missing on agent"; exit 1; }
+      # Pin Copilot CLI to a known-good version so the pipeline is deterministic.
+      # Bump this intentionally after testing a newer CLI release locally.
+      npm install -g @github/copilot@1.0.52
+      copilot --version
+    displayName: Install GitHub Copilot CLI
 
+  # ---------------------------------------------------------------------------
+  # Step 4: Validate required env vars (fail fast with a clear message)
+  # ---------------------------------------------------------------------------
+  # Runs on every build (including manual ones), so misconfiguration shows up
+  # before the agent burns time computing diffs or calling the model.
+  # Logs only non-sensitive metadata (lengths, host, model name) — never the
+  # API key itself.
   - script: |
+      set -euo pipefail
+      # All four vars MUST be present; bail out early otherwise.
+      if [ -z "${FOUNDRY_API_KEY:-}" ]; then
+        echo "ERROR: FOUNDRY_API_KEY is missing or empty"; exit 1
+      fi
+      if [ -z "${FOUNDRY_ENDPOINT:-}" ]; then
+        echo "ERROR: FOUNDRY_ENDPOINT is missing or empty"; exit 1
+      fi
+      if [ -z "${FOUNDRY_MODEL:-}" ]; then
+        echo "ERROR: FOUNDRY_MODEL is missing or empty"; exit 1
+      fi
+      # Guardrail: only accept hostnames that the BYOK detection logic below
+      # knows how to route. Prevents the CLI from silently falling back to
+      # GitHub OAuth if someone misconfigures the endpoint.
+      case "$FOUNDRY_ENDPOINT" in
+        *.openai.azure.com|*.openai.azure.com/|*.services.ai.azure.com|*.services.ai.azure.com/*) ;;
+        *) echo "ERROR: FOUNDRY_ENDPOINT '$FOUNDRY_ENDPOINT' is not a recognized Azure OpenAI / Foundry host"; exit 1 ;;
+      esac
+      # System.AccessToken must be explicitly mapped in env: below — ADO does
+      # not auto-expose it to scripts.
+      if [ -z "${SYSTEM_ACCESSTOKEN:-}" ]; then
+        echo "ERROR: SYSTEM_ACCESSTOKEN is missing (System.AccessToken not mapped)"; exit 1
+      fi
       echo "endpoint=$FOUNDRY_ENDPOINT"
       echo "model=$FOUNDRY_MODEL"
-      echo "api_version=$FOUNDRY_API_VERSION"
-      if [ -z "$FOUNDRY_API_KEY" ]; then
-        echo "ERROR: FOUNDRY_API_KEY is missing or empty"
-        exit 1
-      else
-        echo "api_key length=${#FOUNDRY_API_KEY}"
-      fi
-      if [ -z "$SYSTEM_ACCESSTOKEN" ]; then
-        echo "ERROR: SYSTEM_ACCESSTOKEN is missing (System.AccessToken not mapped)"
-        exit 1
-      else
-        echo "system_accesstoken length=${#SYSTEM_ACCESSTOKEN}"
-      fi
-    displayName: 'Debug: verify env vars (remove after testing)'
+      echo "api_version=${FOUNDRY_API_VERSION:-<unset>}"
+      echo "api_key length=${#FOUNDRY_API_KEY}"
+      echo "system_accesstoken length=${#SYSTEM_ACCESSTOKEN}"
+    displayName: 'Validate required env vars'
     env:
+      # Secret variables (FOUNDRY_API_KEY) and System.AccessToken are NOT
+      # auto-exposed to scripts — they have to be explicitly mapped here.
       FOUNDRY_API_KEY: $(FOUNDRY_API_KEY)
       FOUNDRY_ENDPOINT: $(FOUNDRY_ENDPOINT)
       FOUNDRY_MODEL: $(FOUNDRY_MODEL)
       FOUNDRY_API_VERSION: $(FOUNDRY_API_VERSION)
       SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+  # ---------------------------------------------------------------------------
+  # Step 5: Run the Copilot CLI against the PR diff and write review.md
+  # ---------------------------------------------------------------------------
+  # Conditional on Build.Reason == 'PullRequest' so manual runs of the pipeline
+  # don't burn model tokens or try to post a comment on a non-existent PR.
 
   - script: |
-      . .venv/bin/activate
-      python pr_review.py
-    displayName: Review PR with Copilot SDK + Foundry
+      set -euo pipefail
+
+      # -----------------------------------------------------------------------
+      # 5a. Compute the PR diff against the target branch's merge-base.
+      # -----------------------------------------------------------------------
+      # SYSTEM_PULLREQUEST_TARGETBRANCH is auto-set on PR builds (e.g.
+      # "refs/heads/main"). Fall back to main for manual runs so debugging
+      # locally is easier.
+      target_ref="${SYSTEM_PULLREQUEST_TARGETBRANCH:-refs/heads/main}"
+      target="${target_ref#refs/heads/}"
+      git fetch --no-tags origin "$target"
+      # merge-base gives us the commit where this branch diverged from target,
+      # so the diff is exactly "what this PR adds" — no unrelated history.
+      merge_base="$(git merge-base "origin/$target" HEAD)"
+      git diff "$merge_base"..HEAD > pr.diff
+
+      # Cap diff size to keep token usage / cost predictable.
+      max_chars=60000
+      if [ "$(wc -c < pr.diff)" -gt "$max_chars" ]; then
+        head -c "$max_chars" pr.diff > pr.diff.trunc
+        printf '\n...[diff truncated]...\n' >> pr.diff.trunc
+        mv pr.diff.trunc pr.diff
+      fi
+
+      # Empty diff (e.g. PR with only renames the merge-base squashed away):
+      # signal the post step to skip and exit cleanly.
+      if ! [ -s pr.diff ]; then
+        echo "No diff to review."
+        echo "##vso[task.setvariable variable=REVIEW_SKIP]true"
+        exit 0
+      fi
+
+      # -----------------------------------------------------------------------
+      # 5b. Build the prompt (reviewer persona + diff) for the Copilot CLI.
+      # -----------------------------------------------------------------------
+      # Edit this heredoc to customize the review style (extra checks, output
+      # format, repo-specific rules, etc.). The CLI consumes prompt.md via -p.
+      {
+        echo "You are a senior software engineer performing a code review."
+        echo "Be concise, actionable, and skip nitpicks (style, formatting)."
+        echo
+        echo "Respond in Markdown with these sections:"
+        echo "## Summary"
+        echo "One short paragraph describing what the PR does."
+        echo "## Findings"
+        echo "A bulleted list of concrete issues (bugs, security, perf, correctness)."
+        echo 'Cite file + line where possible. If none, write "No blocking issues found."'
+        echo "## Suggestions"
+        echo "Optional improvements (clarity, tests). Keep brief."
+        echo
+        echo "Review the following pull-request diff."
+        echo
+        echo '```diff'
+        cat pr.diff
+        echo '```'
+      } > prompt.md
+
+      # -----------------------------------------------------------------------
+      # 5c. Configure BYOK so the CLI routes to Azure AI Foundry instead of
+      #     GitHub Copilot's backend. (Without these env vars the CLI would
+      #     try to OAuth-login to GitHub, which would fail in CI.)
+      #
+      #     Same routing rules as foundry_copilot.build_provider():
+      #       *.openai.azure.com         -> provider type "azure"
+      #                                     (needs an explicit API version)
+      #       *.services.ai.azure.com    -> provider type "openai" with the
+      #                                     OpenAI-compatible /models suffix
+      # -----------------------------------------------------------------------
+      endpoint="${FOUNDRY_ENDPOINT%/}"
+      if [[ "$endpoint" == *".openai.azure.com"* ]]; then
+        export COPILOT_PROVIDER_TYPE="azure"
+        export COPILOT_PROVIDER_BASE_URL="$endpoint"
+        export COPILOT_PROVIDER_AZURE_API_VERSION="${FOUNDRY_API_VERSION:-2024-10-21}"
+      else
+        export COPILOT_PROVIDER_TYPE="openai"
+        case "$endpoint" in
+          */models) export COPILOT_PROVIDER_BASE_URL="$endpoint" ;;
+          *)        export COPILOT_PROVIDER_BASE_URL="$endpoint/models" ;;
+        esac
+      fi
+      export COPILOT_PROVIDER_API_KEY="$FOUNDRY_API_KEY"
+      # MODEL_ID is used internally for token-limit lookup; WIRE_MODEL is what
+      # actually gets sent on the request. For Azure deployments these are the
+      # same string (the deployment name).
+      export COPILOT_PROVIDER_MODEL_ID="$FOUNDRY_MODEL"
+      export COPILOT_PROVIDER_WIRE_MODEL="$FOUNDRY_MODEL"
+      export COPILOT_MODEL="$FOUNDRY_MODEL"
+
+      # -----------------------------------------------------------------------
+      # 5d. Invoke the CLI non-interactively.
+      # -----------------------------------------------------------------------
+      #   -p <text>           Non-interactive prompt mode; exits when done.
+      #   --allow-all-tools   Auto-approve any tool the agent does request.
+      #   --deny-tool=shell   The diff is already inlined, so the agent has
+      #   --deny-tool=write   no reason to spawn shells or mutate the repo;
+      #                       denying these shrinks the prompt-injection
+      #                       blast radius from anything in the PR diff.
+      #   --no-ask-user       Disables the ask_user tool so the model can't
+      #                       try to block on a human answer in CI.
+      #   -s / --silent       Print only the final assistant response (no
+      #                       stats/banner) — easy to pipe straight into a file.
+      copilot \
+        -p "$(cat prompt.md)" \
+        --allow-all-tools \
+        --deny-tool='shell' \
+        --deny-tool='write' \
+        --no-ask-user \
+        -s \
+        > review.md
+
+      echo "===== Review ====="
+      cat review.md
+      echo "=================="
+
+      # -----------------------------------------------------------------------
+      # 5e. Smoke-check the output before the post step uses it.
+      # -----------------------------------------------------------------------
+      # Catches a silently-failed CLI run or a garbled response. Better to
+      # fail the build than to spam the PR with an empty / malformed comment.
+      if ! [ -s review.md ]; then
+        echo "ERROR: review.md is empty"; exit 1
+      fi
+      if ! grep -q '^## Summary' review.md; then
+        echo "ERROR: review.md missing expected '## Summary' section"; exit 1
+      fi
+    displayName: Review PR with Copilot CLI + Foundry
     condition: eq(variables['Build.Reason'], 'PullRequest')
     env:
-      # Foundry / model secrets (from variable group)
       FOUNDRY_API_KEY: $(FOUNDRY_API_KEY)
       FOUNDRY_ENDPOINT: $(FOUNDRY_ENDPOINT)
       FOUNDRY_MODEL: $(FOUNDRY_MODEL)
       FOUNDRY_API_VERSION: $(FOUNDRY_API_VERSION)
-      # Required so the script can call the Azure DevOps REST API to post a comment.
-      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
 
+  # ---------------------------------------------------------------------------
+  # Step 6: POST the review to the PR as a new top-level comment thread
+  # ---------------------------------------------------------------------------
+  # Uses the built-in System.AccessToken (Build Service identity). That
+  # identity needs "Contribute to pull requests" on the repo — set that once
+  # under Project Settings → Repos → Repositories → <repo> → Security.
+  - script: |
+      set -euo pipefail
+
+      # Either an empty diff (step 5a) or a missing review.md means we have
+      # nothing meaningful to post. Exit 0 rather than failing the build.
+      if [ "${REVIEW_SKIP:-false}" = "true" ]; then
+        echo "Diff was empty; nothing to post."; exit 0
+      fi
+      if ! [ -s review.md ]; then
+        echo "review.md missing or empty; nothing to post."; exit 0
+      fi
+
+      # Prepend a recognizable header so reviewers can spot the bot comment.
+      {
+        printf '### 🤖 Copilot CLI Review (via Azure AI Foundry)\n\n'
+        cat review.md
+      } > comment.md
+
+      # jq -Rs reads the whole file as a raw string and JSON-encodes it —
+      # handles backticks, quotes, newlines, etc. safely without string
+      # interpolation hazards.
+      jq -Rs '{
+        comments: [{ parentCommentId: 0, content: ., commentType: 1 }],
+        status: 1
+      }' comment.md > payload.json
+
+      # Azure DevOps Git REST API: create a new comment thread on the PR.
+      # Docs: PullRequest Threads — Create (api-version=7.1-preview.1).
+      org_url="${SYSTEM_COLLECTIONURI%/}"
+      url="${org_url}/${SYSTEM_TEAMPROJECT}/_apis/git/repositories/${BUILD_REPOSITORY_ID}/pullRequests/${SYSTEM_PULLREQUEST_PULLREQUESTID}/threads?api-version=7.1-preview.1"
+
+      # ADO REST API uses Basic auth with an empty username and the PAT/
+      # access token as the password.
+      auth=$(printf ':%s' "$SYSTEM_ACCESSTOKEN" | base64 -w0)
+      http_code=$(curl -sS -o response.json -w '%{http_code}' \
+        -X POST "$url" \
+        -H "Content-Type: application/json" \
+        -H "Authorization: Basic $auth" \
+        --data-binary @payload.json)
+
+      echo "POST $url -> HTTP $http_code"
+      cat response.json || true
+      echo
+      # 403 here almost always means the Build Service lacks "Contribute to
+      # pull requests" — check the repo Security tab.
+      if [ "$http_code" -ge 300 ]; then
+        echo "Failed to post PR comment."; exit 1
+      fi
+    displayName: Post review as PR comment
+    condition: eq(variables['Build.Reason'], 'PullRequest')
+    env:
+      # All four ADO-provided vars are mapped explicitly so the script doesn't
+      # depend on agent-specific auto-exposure behavior.
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+      SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+      SYSTEM_TEAMPROJECT: $(System.TeamProject)
+      BUILD_REPOSITORY_ID: $(Build.Repository.ID)
+      SYSTEM_PULLREQUEST_PULLREQUESTID: $(System.PullRequest.PullRequestId)
