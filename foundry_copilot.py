@@ -1,4 +1,8 @@
 """
+NOTE: This file is NOT used by the Azure DevOps pipeline. It is included
+only as a standalone sample showing how to call the GitHub Copilot Python
+SDK against an Azure AI Foundry endpoint.
+
 Use the GitHub Copilot Python SDK with an Azure AI Foundry API key.
 
 Prereqs:
