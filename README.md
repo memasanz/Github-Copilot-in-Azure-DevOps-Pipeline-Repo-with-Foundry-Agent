@@ -385,7 +385,7 @@ same step.
 | Symptom | Likely cause |
 |---------|--------------|
 | CLI exits with HTTP 401 from the provider | Wrong `FOUNDRY_API_KEY`, wrong endpoint host, or wrong deployment name. Verify in the Azure portal under **Keys and Endpoint**. Run `python foundry_copilot.py` locally to confirm the same key/endpoint work. |
-| `copilot: command not found` | The install step failed or Node isn't on PATH. Verify the `NodeTool@0` and `npm install -g @github/copilot` steps ran. |
+| `copilot: command not found` | The install step failed or Node isn't on PATH. Verify the `UseNode@1` and `npm install -g @github/copilot` steps ran. |
 | Pipeline runs but no PR comment appears | Build Service is missing **Contribute to pull requests** permission (step 5), or `SYSTEM_ACCESSTOKEN` isn't mapped into `env:` (it is in the YAML — don't remove it). |
 | `git diff` is empty in the pipeline | `fetchDepth: 0` isn't set on the `checkout` step — verify `azure-pipelines.yml` is unchanged. |
 | Pipeline doesn't trigger on PR | Build Validation policy isn't attached to the target branch (step 6), or the policy is paused. |
